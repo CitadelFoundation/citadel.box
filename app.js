@@ -886,7 +886,7 @@ function bindBootstrap(root, configuration = {}) {
       if (!globalThis.navigator?.clipboard?.writeText) throw new Error("clipboard-unavailable")
       await globalThis.navigator.clipboard.writeText(command.textContent)
       if (attempt !== copyAttempt || revision !== presentationRevision) return
-      status.textContent = "GM command copied."
+      status.textContent = "Preview command copied."
       button.setAttribute("data-copy-state", "copied")
       button.setAttribute("data-feedback", "Copied")
     } catch {
