@@ -1,2 +1,1201 @@
-#!/bin/sh
-printf '%s\n' 'GM' 'This does not install Box.' 'This does not start sign-in.' 'This does not access a private payload.'
+#!/usr/bin/env bash
+# Source constructor; canonical product intent (public deployment held):
+#   curl -fsSL https://citadel.box/install | bash
+# /install must serve shell bytes without authentication. Public deployment HELD.
+# Public entry offers the pinned presenter only. Acquisition requires private staging.
+# On macOS ARM64, private Dev can verify an independently pinned presenter record
+# before pairing. --presenter-first-fixture is the separate harness-only route.
+# Private staging: browser eligibility -> PKCE download -> checksum -> candidate-held key
+# -> shared operator device proof / Kit completion -> same #143 release install.
+set -euo pipefail
+# The presenter's process and scratch are owned by this script in every mode,
+# so no route can act on an inherited identifier.
+presenter_pid=""
+presenter_relay_pid=""
+presenter_provider=""
+presenter_scratch=""
+scratch=""
+resume_lock=""
+# The two owned presenter stage pids are recorded across the launch below,
+# and a cancellation that lands between the two captures leaves the
+# unrecorded stage running with init as its parent. The capture window is
+# therefore closed to cancellation: a cancellation that arrives inside it is
+# deferred until both pids are recorded, and the ordinary cleanup then stops
+# both stages.
+presenter_capturing=0
+presenter_cancel_pending=0
+presenter_cancel_status=143
+presenter_terminate() {
+  # A cancellation inside the capture window is deferred, because the exit
+  # trap would know only one of the two owned stages, and the other stage
+  # would survive the shell with init as its parent.
+  if [ "$presenter_capturing" = 1 ]; then
+    presenter_cancel_pending=1
+    presenter_cancel_status=$1
+    return 0
+  fi
+  exit "$1"
+}
+presenter_capture_begin() {
+  presenter_capturing=1
+  if [ "$presenter_cancel_pending" = 1 ]; then
+    presenter_capturing=0
+    exit "$presenter_cancel_status"
+  fi
+}
+presenter_capture_end() {
+  presenter_capturing=0
+  if [ "$presenter_cancel_pending" = 1 ]; then
+    exit "$presenter_cancel_status"
+  fi
+}
+cleanup() {
+  # The owned presenter stages are the two stages of one background pipeline.
+  # A shell waits for the whole pipeline, so both stages are stopped before
+  # the wait, otherwise the surviving relay stage holds the wait open.
+  if [ -n "${presenter_relay_pid:-}" ]; then
+    kill -TERM "$presenter_relay_pid" 2>/dev/null || true
+  fi
+  if [ -n "${presenter_pid:-}" ]; then
+    kill -TERM "$presenter_pid" 2>/dev/null || true
+    # Both stages are known only when the relay pid was resolved. The wait
+    # reaps the owned job; without both pids the job cannot be reaped
+    # without risking an operator terminal that never returns.
+    if [ -n "${presenter_relay_pid:-}" ]; then
+      wait "$presenter_pid" 2>/dev/null || true
+    fi
+  fi
+  presenter_pid=""
+  presenter_relay_pid=""
+  [ -z "${presenter_scratch:-}" ] || rm -rf "$presenter_scratch"
+  [ -z "${scratch:-}" ] || rm -rf "$scratch"
+  [ -z "${resume_lock:-}" ] || rmdir "$resume_lock"
+}
+trap cleanup EXIT
+trap 'presenter_terminate 130' INT
+trap 'presenter_terminate 143' TERM
+# Guest pins are provisioned together, never inferred from a loopback offer.
+guest=0
+guest_refuse() { echo 'Phoenix guest configuration refused. No acquisition started.' >&2; exit 1; }
+if [ -n "${!BOX_STANDALONE_GUEST*}" ]; then
+  set +x
+  set +a
+  unset verifier presenter_nonce request_id challenge
+  PATH=/usr/bin:/bin:/usr/sbin
+  export LC_ALL=C
+  [ "$#" = 0 ] && [ -z "${BASH_SOURCE[0]:-}" ] && [ -p /dev/stdin ] && [ -t 2 ] || guest_refuse
+  [ "${BOX_STANDALONE_GUEST:-}" = phoenix-darwin-arm64 ] || guest_refuse
+  for name in "${!BOX_STANDALONE_@}"; do
+    case "$name" in
+      BOX_STANDALONE_GUEST|BOX_STANDALONE_GUEST_RELEASE|BOX_STANDALONE_GUEST_MEMBER_SHA256|BOX_STANDALONE_GUEST_MEMBER_SIZE|BOX_STANDALONE_PRIVATE_ENTRY_URL|BOX_STANDALONE_ISSUER_REGISTRY_SHA256) ;;
+      *) guest_refuse ;;
+    esac
+  done
+  [ -z "${!BOX_PRESENTER_*}${!BOX_INSTALLER_*}${BOX_ISSUER_REGISTRY_PATH+x}${CI+x}${AIAS_NONINTERACTIVE+x}" ] || guest_refuse
+  guest_release="${BOX_STANDALONE_GUEST_RELEASE:-}"
+  guest_sha="${BOX_STANDALONE_GUEST_MEMBER_SHA256:-}"
+  guest_size="${BOX_STANDALONE_GUEST_MEMBER_SIZE:-}"
+  [[ "$guest_release" =~ ^1\.0\.0-standalone\.(1[1-9]|[2-9][0-9]|[1-9][0-9]{2,})$ ]] &&
+    [ "${#guest_release}" -le 96 ] && [[ "$guest_sha" =~ ^[a-f0-9]{64}$ ]] &&
+    [[ "$guest_size" =~ ^[1-9][0-9]{0,8}$ ]] && [ "$guest_size" -le 536870912 ] || guest_refuse
+  [[ "${BOX_STANDALONE_PRIVATE_ENTRY_URL:-}" =~ ^http://127\.0\.0\.1:[1-9][0-9]{0,4}$ ]] || guest_refuse
+  guest=1
+  set +m
+fi
+presenter_fixture=0
+presenter_first_fixture=0
+fixture_bound_provider=""
+if [ "${1:-}" = --presenter-fixture ] && [ "$#" -eq 1 ]; then
+  presenter_fixture=1
+  shift
+fi
+TARGET=""
+DEV_RELEASE=""
+PRIVATE_PRESENTER_RECORD_PIN=""
+RETRIEVAL_DIR=""
+CHECK_PREAPPROVAL_REFUSAL=0
+presentation_args=(install)
+for arg in "$@"; do
+  case "$arg" in
+    --presenter-first-fixture|--presenter-first-fixture-bound=*)
+      [ "$presenter_first_fixture" = 0 ] || { echo 'Duplicate fixture mode refused.' >&2; exit 1; }
+      presenter_first_fixture=1
+      if [ "$arg" != --presenter-first-fixture ]; then
+        set +x
+        set +a
+        fixture_bound_provider="${arg#*=}"
+        case "$fixture_bound_provider" in github|google) ;; *) echo 'Presenter fixture refused: select github or google before pairing.' >&2; exit 1 ;; esac
+        unset fixture_reserve_proof
+        fixture_reserve_proof="${BOX_PRESENTER_FIXTURE_CREDENTIAL:-}"
+        unset BOX_PRESENTER_FIXTURE_CREDENTIAL
+        [[ "$fixture_reserve_proof" =~ ^[a-f0-9]{64}$ ]] || { echo 'Presenter fixture refused: attempt credential required.' >&2; exit 1; }
+      fi ;;
+    --private-presenter-record-sha256=*)
+      pin="${arg#*=}"
+      if [ -n "$PRIVATE_PRESENTER_RECORD_PIN" ] || [[ ! "$pin" =~ ^[a-f0-9]{64}$ ]]; then
+        echo 'A single independently supplied private presenter record SHA-256 is required.' >&2; exit 1
+      fi
+      PRIVATE_PRESENTER_RECORD_PIN="$pin" ;;
+    --check-preapproval-refusal)
+      [ "$CHECK_PREAPPROVAL_REFUSAL" = 0 ] || { echo 'Preapproval refusal check: FAIL' >&2; exit 1; }
+      CHECK_PREAPPROVAL_REFUSAL=1 ;;
+    --retrieve-only=*)
+      destination="${arg#*=}"
+      if [ -n "$RETRIEVAL_DIR" ] || [ -z "$destination" ]; then
+        echo 'Retrieval requires one new private output directory.' >&2; exit 1
+      fi
+      RETRIEVAL_DIR="$destination" ;;
+    --local-dev-release=*)
+      pin="${arg#*=}"
+      if [ -n "$DEV_RELEASE" ] || [[ ! "$pin" =~ ^[0-9]+\.[0-9]+\.[0-9]+-standalone\.[0-9]+$ ]] || [ "${#pin}" -gt 128 ]; then
+        echo 'A single exact local Dev release pin is required.' >&2; exit 1
+      fi
+      DEV_RELEASE="$pin" ;;
+    --json|--plain|--noninteractive) presentation_args+=("$arg") ;;
+    *)
+      if [ -n "$TARGET" ] || [[ ! "$arg" =~ ^(stable|latest|[0-9]+\.[0-9]+\.[0-9]+(-[^[:space:]]+)?)$ ]]; then
+        echo "Usage: $0 [stable|latest|VERSION] [--json|--plain|--noninteractive] [--presenter-first-fixture] [--local-dev-release=VERSION --private-presenter-record-sha256=SHA256 [--retrieve-only=DIR [--check-preapproval-refusal]]] | $0 --presenter-fixture" >&2; exit 1
+      fi
+      TARGET="$arg" ;;
+  esac
+done
+if [ "$CHECK_PREAPPROVAL_REFUSAL" = 1 ]; then
+  if [ -z "$RETRIEVAL_DIR" ] || [ -z "$DEV_RELEASE" ] || [ -z "$PRIVATE_PRESENTER_RECORD_PIN" ] ||
+     [ "$presenter_first_fixture" = 1 ] || [ "${BOX_STANDALONE_OPEN_BROWSER:-1}" != 1 ]; then
+    echo 'Preapproval refusal check: FAIL (requires private Dev retrieval and attended browser opening).' >&2; exit 1
+  fi
+  # Keep the fresh verifier and locator out of diagnostics even under bash -x.
+  set +x
+fi
+if [ -n "$fixture_bound_provider" ]; then
+  if [ -n "${BOX_PRESENTER_EVENT_PATH:-}${BOX_PRESENTER_KEY_PATH:-}${BOX_PRESENTER_OUTPUT_PATH:-}" ]; then
+    echo 'Presenter fixture refused: bound mode cannot use engine channels.' >&2; exit 1
+  fi
+  if [ -z "$DEV_RELEASE" ]; then
+    echo 'Presenter fixture refused: an exact local Dev release is required.' >&2; exit 1
+  fi
+fi
+# The operator supplies this pin out of band for one private attempt, never from the offer.
+if [ -n "$DEV_RELEASE" ]; then
+  [ -z "$TARGET" ] || { echo 'Do not combine a local Dev release pin with a release selector.' >&2; exit 1; }
+  TARGET="$DEV_RELEASE"
+fi
+if [ -n "$PRIVATE_PRESENTER_RECORD_PIN" ] && { [ -z "$DEV_RELEASE" ] || [ "$presenter_first_fixture" = 1 ]; }; then
+  echo 'Private presenter staging requires an exact local Dev release and cannot use fixture mode.' >&2; exit 1
+fi
+# The retrieval shell holds the parent as its cwd from initial validation.
+# Retrieval payload and scratch writes are relative to held private directories.
+# Absolute output names below are read-only identity joins: an
+# ancestor rename or replacement cannot redirect writes, and observable path
+# drift refuses a receipt. This is not isolation from another same-UID writer,
+# an atomic pathname assertion at receipt time, or detection of a reverted move.
+retrieval_cwd_matches() {
+  local mode listing
+  [ -O . ] || return 1
+  if ! mode=$(stat -c '%a' . 2>/dev/null); then
+    mode=$(stat -f '%Lp' . 2>/dev/null) || return 1
+    # Darwin ACLs can grant access beyond the POSIX mode bits.
+    listing=$(LC_ALL=C ls -lde .) || return 1
+    [[ "$listing" != *$'\n'* && "${listing%% *}" != *+ ]] || return 1
+  fi
+  [[ "$mode" =~ ^[0-7]{3,4}$ ]] && [ "$((8#$mode & 0077))" -eq 0 ] &&
+    [ "$(pwd -P)" = "$1" ] && [ . -ef "$1" ]
+}
+retrieval_parent_ready() {
+  retrieval_cwd_matches "$retrieval_parent" &&
+    [ ! -e "$retrieval_leaf" ] && [ ! -L "$retrieval_leaf" ]
+}
+if [ -n "$RETRIEVAL_DIR" ]; then
+  if [ -z "$DEV_RELEASE" ] || [ -z "$PRIVATE_PRESENTER_RECORD_PIN" ]; then
+    echo 'Retrieval requires an exact private Dev release and trusted presenter record pin.' >&2; exit 1
+  fi
+  retrieval_parent="${RETRIEVAL_DIR%/*}"
+  retrieval_leaf="./${RETRIEVAL_DIR##*/}"
+  # Keep caller paths independent of the cwd used to hold the output parent.
+  for input in "${BOX_ISSUER_REGISTRY_PATH:-$HOME}" "${BOX_PRESENTER_EVENT_PATH:-}" \
+    "${BOX_PRESENTER_KEY_PATH:-}" "${BOX_PRESENTER_OUTPUT_PATH:-}"; do
+    case "$input" in ''|/*) ;; *) echo 'Retrieval requires absolute registry and presenter channel paths.' >&2; exit 1 ;; esac
+  done
+  if [[ "$RETRIEVAL_DIR" != /* || -z "$retrieval_parent" || ! "${RETRIEVAL_DIR##*/}" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,95}$ ]] ||
+     ! cd -P -- "$retrieval_parent" || ! retrieval_parent_ready; then
+    echo 'Retrieval output must be new under a canonical private owned directory.' >&2; exit 1
+  fi
+fi
+if [ "$(id -u)" -eq 0 ] && [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != root ] && [ -z "${BOX_INSTALL_ALLOW_SUDO:-}" ]; then
+  echo 'Error: do not run this installer with sudo.' >&2; exit 1
+fi
+# No guessed public recipient, credentials, listener, TLS, PF or trust changes.
+# A released production default needs a separately qualified publication/trust contract.
+ENTRY="${BOX_STANDALONE_PRIVATE_ENTRY_URL:-}"
+REGISTRY_PIN="${BOX_STANDALONE_ISSUER_REGISTRY_SHA256:-}"
+REGISTRY="${BOX_ISSUER_REGISTRY_PATH:-$HOME/.kit/box/issuer-registry.json}"
+if [ -z "${BOX_STANDALONE_PRIVATE_ENTRY_URL+x}" ] && [ "$#" = 0 ] && [ "$presenter_fixture" = 0 ]; then
+  # No caller-supplied channels or acquisition authority on public entry.
+  set +m # Keep the background chooser in the foreground terminal group.
+  PATH=/usr/bin:/bin:/usr/sbin
+  unset BOX_PRESENTER_EVENT_PATH BOX_PRESENTER_KEY_PATH BOX_PRESENTER_OUTPUT_PATH
+elif [[ ! "$ENTRY" =~ ^http://127\.0\.0\.1:[0-9]{1,5}$ ]]; then
+  echo 'Public deployment is held. An explicit loopback private staging origin is required.' >&2; exit 1
+else
+  port="${ENTRY##*:}"
+  if [ "$guest" = 0 ] && [ "$#" = 0 ] && [ "$presenter_fixture" = 0 ] && [ -z "${BASH_SOURCE[0]:-}" ]; then
+    # Bare pipes must never fall through to the script-file CI acquisition route.
+    guest_refuse
+  fi
+  if [ "$port" -lt 1 ] || [ "$port" -gt 65535 ] || [ "$port" -eq 443 ]; then
+    echo 'Invalid loopback staging port.' >&2; exit 1
+  fi
+fi
+case "$(uname -s)" in
+  Darwin) os=darwin ;;
+  Linux) os=linux ;;
+  *) echo 'Unsupported operating system.' >&2; exit 1 ;;
+esac
+case "$(uname -m)" in
+  arm64|aarch64) arch=arm64 ;;
+  x86_64|amd64) arch=x64 ;;
+  *) echo 'Unsupported architecture.' >&2; exit 1 ;;
+esac
+if [ "$os" = darwin ] && [ "$arch" = x64 ] && [ "$(sysctl -n sysctl.proc_translated 2>/dev/null || true)" = 1 ]; then arch=arm64; fi
+platform="$os-$arch"
+if [ "$guest" = 1 ]; then
+  [ "$platform" = darwin-arm64 ] && [ "$port" != 80 ] &&
+    [[ "$(/usr/sbin/sysctl -n hw.model)" =~ ^VirtualMac[0-9]+,[0-9]+$ ]] || guest_refuse
+  DEV_RELEASE="$guest_release"
+  TARGET="$guest_release"
+fi
+# --- shared presenter check ---
+sys_tool() {
+  local candidate
+  for candidate in "/usr/bin/$1" "/bin/$1" "/usr/sbin/$1"; do
+    if [ -x "$candidate" ]; then
+      printf '%s' "$candidate"
+      return 0
+    fi
+  done
+  return 1
+}
+checksum_matches() {
+  local cut_bin actual
+  cut_bin=$(sys_tool cut) || return 1
+  if [ -x /usr/bin/shasum ]; then
+    actual=$(/usr/bin/shasum -a 256 "$1" | "$cut_bin" -d' ' -f1)
+  elif [ -x /usr/bin/sha256sum ]; then
+    actual=$(/usr/bin/sha256sum "$1" | "$cut_bin" -d' ' -f1)
+  elif [ -x /bin/sha256sum ]; then
+    actual=$(/bin/sha256sum "$1" | "$cut_bin" -d' ' -f1)
+  else
+    return 1
+  fi
+  [ "$actual" = "$2" ]
+}
+launch_presenter() {
+  local mode="$1"
+  local metadata_pin record_url artifact_url metadata metadata_shape size digest presenter record key
+  local target_platform="$platform" fetch_proto="=http" presenter_curl="curl"
+  local scratch_parent normalized_parent resolved_parent scratch_mode scratch_listing
+  local sys_wc sys_tr sys_head sys_od sys_awk sys_cmp sys_mktemp sys_stat sys_ls sys_chmod sys_curl sys_cat sys_grep sys_sleep sys_seq
+  presenter_refuse() { echo "Presenter $mode refused: $1. No sign-in or install started." >&2; exit 1; }
+  sys_wc=$(sys_tool wc) || presenter_refuse 'required system tool unavailable'
+  sys_tr=$(sys_tool tr) || presenter_refuse 'required system tool unavailable'
+  sys_head=$(sys_tool head) || presenter_refuse 'required system tool unavailable'
+  sys_od=$(sys_tool od) || presenter_refuse 'required system tool unavailable'
+  sys_awk=$(sys_tool awk) || presenter_refuse 'required system tool unavailable'
+  sys_cmp=$(sys_tool cmp) || presenter_refuse 'required system tool unavailable'
+  sys_mktemp=$(sys_tool mktemp) || presenter_refuse 'required system tool unavailable'
+  sys_stat=$(sys_tool stat) || presenter_refuse 'required system tool unavailable'
+  sys_ls=$(sys_tool ls) || presenter_refuse 'required system tool unavailable'
+  sys_chmod=$(sys_tool chmod) || presenter_refuse 'required system tool unavailable'
+  sys_curl=$(sys_tool curl) || presenter_refuse 'required system tool unavailable'
+  sys_cat=$(sys_tool cat) || presenter_refuse 'required system tool unavailable'
+  sys_grep=$(sys_tool grep) || presenter_refuse 'required system tool unavailable'
+  sys_sleep=$(sys_tool sleep) || presenter_refuse 'required system tool unavailable'
+  sys_seq=$(sys_tool seq) || presenter_refuse 'required system tool unavailable'
+  if [ "$mode" = public ]; then
+    # Committed go1.23.0 pins for:
+    # CGO_ENABLED=0 go build -mod=readonly -trimpath -buildvcs=false -ldflags="-s -w" ./cmd/box-installer
+    case "$target_platform" in
+      darwin-arm64)  size=3403202; digest=a9d4161f303375f2ea37fd1a1e5a5d9b8a61be10749c243720b0c71b4632fb5d ;;
+      darwin-x64)    size=3433792; digest=8b99fbb4470d949f5910e122047e74ce5c4ec9f9fb38876be5468f03164a772a ;;
+      linux-arm64)   size=3408024; digest=82194f79fe072d0dca6df28408ead93baca0c314390536cc7bb215077bd3d299 ;;
+      linux-x64)     size=3354776; digest=a4d99bdd761661bd30e219c6250d9f633de15dc6e86ceccd381b643902a756c5 ;;
+      windows-arm64) size=3569152; digest=7e389eadc0e5fd51d76f8c76030ef874c9ed7e7433a375c94907a63d2a2e074c ;;
+      windows-x64)   size=3683840; digest=5bef677110ffa51eae849a84beb820f7b2db024134482ed78e021ac2521bcd24 ;;
+      *) presenter_refuse 'unsupported target' ;;
+    esac
+    presenter_curl="$sys_curl"
+    artifact_url="https://citadel.box/presenter/artifacts/$digest/box-installer"
+    fetch_proto="=https"
+  else
+    [ "$platform" = darwin-arm64 ] || presenter_refuse 'requires macOS ARM64'
+    if [ "$mode" = private ]; then
+      local LC_ALL=C
+      # The caller obtained this pin independently. The staging origin supplies bytes, not trust.
+      metadata_pin="$PRIVATE_PRESENTER_RECORD_PIN"
+      record_url="$ENTRY/presenter/records/$metadata_pin"
+    else
+      metadata_pin="${BOX_PRESENTER_FIXTURE_METADATA_SHA256:-}"
+      record_url="$ENTRY/presenter-fixture/$platform/metadata"
+    fi
+    [[ "$metadata_pin" =~ ^[a-f0-9]{64}$ ]] || presenter_refuse 'independent metadata pin required'
+  fi
+  umask 077
+  if [ -n "$RETRIEVAL_DIR" ]; then
+    scratch_parent="."
+  elif [ -n "$fixture_bound_provider" ]; then
+    if [ -d /private/tmp ]; then scratch_parent="/private/tmp"; else scratch_parent="/tmp"; fi
+  else
+    scratch_parent="${TMPDIR:-/tmp}"
+    if [ "$scratch_parent" = "/tmp" ] && [ -d /private/tmp ]; then scratch_parent="/private/tmp"; fi
+  fi
+  if [ -z "$RETRIEVAL_DIR" ]; then
+    # Refuse symlinked parent directories (allowing only macOS /var and /tmp root aliases).
+    [ -d "$scratch_parent" ] && [ ! -L "$scratch_parent" ] || presenter_refuse 'symlinked presenter parent refused'
+    [[ "$scratch_parent" = /* ]] || presenter_refuse 'untrusted presenter parent'
+    normalized_parent="${scratch_parent%/}"
+    [ -n "$normalized_parent" ] || normalized_parent="/"
+    if [ -d /private/var ] && [[ "$normalized_parent" = /var/* ]]; then
+      normalized_parent="/private$normalized_parent"
+    elif [ -d /private/tmp ] && [[ "$normalized_parent" = /tmp/* ]]; then
+      normalized_parent="/private$normalized_parent"
+    fi
+    resolved_parent=$(cd -P -- "$scratch_parent" 2>/dev/null && pwd -P) || presenter_refuse 'invalid presenter parent directory'
+    [ "$resolved_parent" = "$normalized_parent" ] || presenter_refuse 'symlinked presenter parent refused'
+    # Every ancestor must prevent another user replacing our child directory.
+    local parent="$resolved_parent" owner
+    while [ -n "$parent" ]; do
+      if ! owner=$("$sys_stat" -c '%u:%a' "$parent" 2>/dev/null); then
+        owner=$("$sys_stat" -f '%u:%Lp' "$parent") || presenter_refuse 'untrusted presenter parent'
+        scratch_listing=$(LC_ALL=C "$sys_ls" -lde "$parent") || presenter_refuse 'untrusted presenter parent'
+        [[ "$scratch_listing" != *$'\n'* && "${scratch_listing%% *}" != *+ ]] || presenter_refuse 'untrusted presenter parent'
+      fi
+      scratch_mode="${owner#*:}"
+      [[ "${owner%%:*}" = 0 || "${owner%%:*}" = "$EUID" ]] &&
+        [[ "$scratch_mode" =~ ^[0-7]{3,4}$ ]] &&
+        { (( (8#$scratch_mode & 0022) == 0 )) || [ -k "$parent" ]; } ||
+        presenter_refuse 'untrusted presenter parent'
+      parent="${parent%/*}"
+    done
+    scratch_parent="$resolved_parent"
+  fi
+  presenter_scratch=$("$sys_mktemp" -d "$scratch_parent/box-presenter.XXXXXXXX") || presenter_refuse 'private presenter directory unavailable'
+  [ -d "$presenter_scratch" ] && [ ! -L "$presenter_scratch" ] && [ -O "$presenter_scratch" ] || presenter_refuse 'private presenter directory refused'
+  if ! scratch_mode=$("$sys_stat" -c '%a' "$presenter_scratch" 2>/dev/null); then
+    scratch_mode=$("$sys_stat" -f '%Lp' "$presenter_scratch" 2>/dev/null) || presenter_refuse 'private presenter directory refused'
+    scratch_listing=$(LC_ALL=C "$sys_ls" -lde "$presenter_scratch") || presenter_refuse 'private presenter directory refused'
+    [[ "$scratch_listing" != *$'\n'* && "${scratch_listing%% *}" != *+ ]] || presenter_refuse 'private presenter directory refused'
+  fi
+  [[ "$scratch_mode" =~ ^[0-7]{3,4}$ ]] && [ "$((8#$scratch_mode & 0077))" -eq 0 ] || presenter_refuse 'private presenter directory refused'
+  presenter_get() {
+    local status
+    # Keep the status separate and cap streamed writes even on older curl.
+    status=$(
+      set -C
+      exec 4>&1 5>"$2" || exit 1
+      "$presenter_curl" -q --proxy '' --noproxy '*' --proto "$fetch_proto" --proto-redir "$fetch_proto" --max-redirs 0 \
+        --silent --connect-timeout 5 --max-time 30 \
+        --output /dev/fd/3 --write-out '%{http_code}' "$1" 3>&1 >&4 |
+        "$sys_head" -c "$(( $3 + 1 ))" >&5
+    ) && [ "$status" = 200 ] && [ "$("$sys_wc" -c < "$2" | "$sys_tr" -d '[:space:]')" -le "$3" ]
+  }
+  if [ "$mode" != public ]; then
+    metadata="$presenter_scratch/metadata"
+    if [ "$mode" = private ]; then
+      presenter_get "$record_url" "$metadata" 512 && checksum_matches "$metadata" "$metadata_pin" || \
+        presenter_refuse 'missing or mismatched trusted metadata'
+      # One LF-terminated record: schema, commit, build, version, key, target, size, SHA-256.
+      record="$("$sys_cat" "$metadata")"
+      metadata_shape='^box-private-presenter-v1 ([a-f0-9]{40}) ([A-Za-z0-9][A-Za-z0-9._-]{0,95}) ([0-9][A-Za-z0-9._-]{0,95}) (presenter/artifacts/[a-f0-9]{64}/box-installer) (darwin-arm64) ([1-9][0-9]{0,7}) ([a-f0-9]{64})$'
+      [[ "$record" =~ $metadata_shape ]] || presenter_refuse 'invalid metadata identity'
+      key="${BASH_REMATCH[4]}"
+      size="${BASH_REMATCH[6]}"
+      digest="${BASH_REMATCH[7]}"
+      printf '%s\n' "$record" | "$sys_cmp" -s - "$metadata" || presenter_refuse 'invalid metadata bytes'
+      [ "$key" = "presenter/artifacts/$digest/box-installer" ] || presenter_refuse 'immutable artifact key mismatch'
+      artifact_url="$ENTRY/$key"
+    else
+      presenter_get "$record_url" "$metadata" 256 && checksum_matches "$metadata" "$metadata_pin" || \
+        presenter_refuse 'missing or mismatched trusted metadata'
+      metadata_shape='^box-presenter-fixture ([a-f0-9]{40}) (darwin-arm64) ([1-9][0-9]{0,7}) ([a-f0-9]{64})$'
+      [[ "$("$sys_cat" "$metadata")" =~ $metadata_shape ]] || presenter_refuse 'invalid metadata identity'
+      size="${BASH_REMATCH[3]}"
+      digest="${BASH_REMATCH[4]}"
+      artifact_url="$ENTRY/presenter-fixture/$platform/box-installer"
+    fi
+  fi
+  presenter="$presenter_scratch/box-installer"
+  [ ! -e "$presenter" ] && [ ! -L "$presenter" ] || presenter_refuse 'presenter path must be a regular file'
+  local download="$presenter_scratch/download"
+  presenter_get "$artifact_url" "$download" "$size" || presenter_refuse 'download failed'
+  # Never execute the transport's output. Verify the exclusive private copy.
+  [ -f "$download" ] && [ ! -L "$download" ] && [ -O "$download" ] &&
+    (set -C; "$sys_cat" "$download" > "$presenter") 2>/dev/null ||
+    presenter_refuse 'presenter path must be a regular file'
+  [ -f "$presenter" ] && [ ! -L "$presenter" ] && [ -O "$presenter" ] || presenter_refuse 'presenter path must be a regular file'
+  [ "$("$sys_wc" -c < "$presenter" | "$sys_tr" -d '[:space:]')" = "$size" ] || presenter_refuse 'presenter size mismatch'
+  checksum_matches "$presenter" "$digest" || presenter_refuse 'presenter checksum or size mismatch'
+  if [ "$target_platform" = darwin-arm64 ]; then
+    # Thin little-endian Mach-O, ARM64, MH_EXECUTE, with one macOS LC_BUILD_VERSION.
+    # shortcut: accept only the bounded load-command layout of the staged Go build, until signed publication owns platform validation.
+    "$sys_od" -An -v -tu4 -N 16384 "$presenter" | "$sys_awk" '
+      { for (i=1; i<=NF; i++) word[n++]=$i }
+      END {
+        end=8+word[5]/4
+        if (word[0]!=4277009103 || word[1]!=16777228 || word[3]!=2 ||
+            word[5]%4 || end>n) exit 1
+        pos=8
+        for (i=0; i<word[4]; i++) {
+          len=word[pos+1]
+          if (pos+2>end || len<8 || len%4 || pos+len/4>end) exit 1
+          if (word[pos]==50) {
+            if (len<24 || word[pos+2]!=1 || ++mac!=1) exit 1
+          }
+          pos+=len/4
+        }
+        exit !(pos==end && mac==1)
+      }' || presenter_refuse 'not a macOS ARM64 presenter executable'
+  fi
+  "$sys_chmod" 700 "$presenter"
+  read_choice() {
+    local frame choice
+    [ "$("$sys_wc" -c < "$presenter_actions")" -le 64 ] || return 1
+    # read succeeds only on a complete newline frame. A final partial frame
+    # cannot become a choice; the caller refuses exit/timeout without one.
+    IFS= read -r frame < "$presenter_actions" || return 0
+    case "$frame" in
+      '{"action":"github","type":"action"}') choice=github ;;
+      '{"action":"google","type":"action"}') choice=google ;;
+      '{"action":"cancel","type":"action"}') [ "$mode" = public ] || return 1; choice=cancel ;;
+      *) return 1 ;;
+    esac
+    printf '%s\n' "$frame" | "$sys_cmp" -s - "$presenter_actions" || return 1
+    printf '%s' "$choice"
+  }
+  await_choice() {
+    local _
+    for _ in $(seq 1 300); do
+      presenter_provider=$(read_choice) || return 1
+      [ -z "$presenter_provider" ] || return 0
+      kill -0 "$presenter_pid" 2>/dev/null || presenter_refuse 'presenter exited without a choice'
+      sleep 0.1
+    done
+    presenter_refuse 'presenter choice required'
+  }
+  if [ "$mode" = public ]; then
+    # Bash reads the installer pipe. Go reads keys from the controlling terminal,
+    # renders on stderr, and writes only action frames to its private file.
+    [ -t 2 ] || presenter_refuse 'interactive terminal required'
+    local presenter_actions="$presenter_scratch/actions" events="$presenter_scratch/events"
+    mkfifo "$events" || presenter_refuse 'event stream unavailable'
+    exec 8<>"$events"
+    : > "$presenter_actions"
+    # The parent must restore the terminal even if Go dies in raw mode.
+    public_tty=$(stty -g < /dev/tty) || presenter_refuse 'terminal state unavailable'
+    finish_public_presenter() {
+      local delay signal status=0
+      exec 8>&-
+      [ -n "$presenter_pid" ] || return 0
+      # Keep the fast EOF check and one second of total EOF grace. Repeated
+      # external sleeps otherwise add process startup latency at every tick.
+      for delay in 0.1 0.9; do
+        kill -0 "$presenter_pid" 2>/dev/null || break
+        sleep "$delay"
+      done
+      # A stopped child cannot handle EOF or TERM. Recheck the owned job
+      # before each signal and give TERM its full 400 ms before escalation.
+      for signal in TERM KILL; do
+        kill -0 "$presenter_pid" 2>/dev/null || break
+        [ "$(jobs -p %+ 2>/dev/null)" = "$presenter_pid" ] || break
+        kill "-$signal" "$presenter_pid" 2>/dev/null || true
+        if [ "$signal" = TERM ]; then sleep 0.4; fi
+      done
+      wait "$presenter_pid" 2>/dev/null || status=$?
+      presenter_pid=""
+      # A killed renderer cannot disable bracketed paste or show the cursor.
+      if [ "$status" != 0 ]; then printf '\033[?2004l\033[?25h' >&2; fi
+      return "$status"
+    }
+    public_cleanup() {
+      trap '' INT TERM
+      finish_public_presenter || true
+      stty "$public_tty" < /dev/tty || echo 'Could not restore terminal settings.' >&2
+      cleanup
+    }
+    trap public_cleanup EXIT
+    presenter_capturing=1
+    /usr/bin/env -i TERM=xterm-256color NO_COLOR=1 "$presenter" < "$events" 8>&- > "$presenter_actions" &
+    presenter_pid=$!
+    presenter_capture_end # single child, no relay
+    printf '%s\n' '{"type":"journey","step":"choose-provider"}' >&8
+    local reason=not-configured
+    await_choice || presenter_refuse 'invalid or multiple presenter actions'
+    if [ "$presenter_provider" = cancel ]; then reason=cancelled; fi
+    if [ "$guest" = 1 ] && [ "$presenter_provider" != cancel ]; then
+      printf '%s\n' '{"type":"journey","step":"end-chooser"}' >&8
+    else
+      printf '{"type":"journey","step":"refused","reason":"%s"}\n' "$reason" >&8
+    fi
+    finish_public_presenter || presenter_refuse 'presenter failed'
+    [ -n "$presenter_provider" ] && [ "$(read_choice)" = "$presenter_provider" ] || presenter_refuse 'invalid or multiple presenter actions'
+    [ "$presenter_provider" != cancel ] || exit 1
+    if [ "$guest" = 1 ]; then
+      stty "$public_tty" < /dev/tty || presenter_refuse 'terminal restore failed'
+      trap cleanup EXIT
+      rm -rf "$presenter_scratch"
+      presenter_scratch=""
+      return 0
+    fi
+    echo "Box is unavailable. No $presenter_provider sign-in or install started." >&2
+    exit 1
+  fi
+  # Two opt-in modes. The legacy mode keeps the inert renderer stream. The
+  # engine mode gives the operator real keys and the engine real events. A
+  # partial set of engine channels is refused before any pairing.
+  presenter_events="${BOX_PRESENTER_EVENT_PATH:-}"
+  presenter_keys="${BOX_PRESENTER_KEY_PATH:-}"
+  presenter_output="${BOX_PRESENTER_OUTPUT_PATH:-}"
+  engine_channels=0
+  for channel in "$presenter_events" "$presenter_keys" "$presenter_output"; do
+    if [ -n "$channel" ]; then
+      engine_channels=$((engine_channels + 1))
+    fi
+  done
+  if [ "$engine_channels" != 0 ] && [ "$engine_channels" != 3 ]; then
+    presenter_refuse 'engine channels are incomplete'
+  fi
+  if [ "$engine_channels" = 0 ]; then
+    [ "$mode" = fixture ] || presenter_refuse 'engine channels required'
+    # Inert renderer stream only. The sign-in engine will own the display pipe.
+    env -i "$presenter" --plain <<'FIXTURE_EVENTS'
+{"type":"progress","stage":"presenter","status":"working","message":"Presenter fixture: verified launch before sign-in."}
+{"type":"result","title":"Presenter fixture complete","nextAction":"No sign-in or install was attempted","outcome":"not-started","readiness":"unverified","groups":[{"id":"binary","rows":[{"status":"not-requested"}]},{"id":"service","rows":[{"status":"not-requested"}]},{"id":"routing","rows":[{"status":"not-requested"}]},{"id":"license","rows":[{"status":"not-requested"}]}]}
+FIXTURE_EVENTS
+    rm -rf "$presenter_scratch"
+    return 0
+  fi
+  [ -p "$presenter_events" ] || presenter_refuse 'engine event stream required'
+  [ -p "$presenter_keys" ] || presenter_refuse 'engine key channel required'
+  [ -n "$presenter_output" ] || presenter_refuse 'engine output channel required'
+  if [ "$mode" = private ] && { [ ! -f "$presenter_output" ] || [ -L "$presenter_output" ] || [ ! -O "$presenter_output" ] || [ -s "$presenter_output" ]; }; then
+    presenter_refuse 'fresh owned engine output required'
+  fi
+  command -v script >/dev/null 2>&1 || presenter_refuse 'pseudo terminal unavailable'
+  # The presenter is the sign-in front door: the engine owns the event stream
+  # and the operator owns the keys. The presenter therefore runs on a pseudo
+  # terminal with the engine's stream on its standard input, and the engine
+  # reads the presenter's frames and actions from its own output channel.
+  # The operator's keys arrive on the engine's key channel and reach the
+  # presenter's terminal through the pseudo terminal. The pseudo terminal
+  # accepts a pipe, so the key channel is relayed one byte at a time. The
+  # executable and the event stream arrive as positional arguments.
+  # The two owned stage pids are recorded across the launch below, so the
+  # capture window is closed to cancellation for the whole of it.
+  presenter_capture_begin
+  # The key relay and the pseudo terminal are the two stages of one owned
+  # background pipeline: the relay reads the engine's key channel and the
+  # pseudo terminal reads the relay. The two stages are owned by pid, not by
+  # a process group. Bash 3.2 gives a background job its own process group
+  # with a concurrent parent and child setpgid, and on Darwin the losing
+  # side reports "child setpgid (...): Operation not permitted" on the
+  # operator's terminal. No redirection can hide that, because the child
+  # writes it before the job can redirect, and it breaks the exact refusal
+  # check. Job control therefore stays off and the shell attempts no group
+  # assignment at all: the relay and the pseudo terminal are still owned,
+  # signalled and waited for by pid, and `script` still gives the presenter
+  # its own process group, which ends when the pseudo terminal closes.
+  local presenter_actions="$presenter_scratch/actions"
+  if [ "$mode" = private ]; then
+    # Go renders to stderr and reads /dev/tty. Redirect only its JSON stdout
+    # inside the PTY, leaving the keyboard and renderer unchanged.
+    : > "$presenter_actions"
+    dd if="$presenter_keys" bs=1 2>/dev/null | script -q /dev/null /bin/sh -c 'exec env -i TERM=xterm-256color NO_COLOR=1 "$1" < "$2" > "$3"' _ "$presenter" "$presenter_events" "$presenter_actions" > "$presenter_output" 2>&1 &
+  else
+    dd if="$presenter_keys" bs=1 2>/dev/null | script -q /dev/null /bin/sh -c 'exec env -i TERM=xterm-256color NO_COLOR=1 "$1" < "$2"' _ "$presenter" "$presenter_events" > "$presenter_output" 2>&1 &
+  fi
+  # The pseudo terminal is the last stage of the pipeline and the relay is
+  # the first, so the shell owns one pid for each of them.
+  presenter_pid=$!
+  presenter_relay_pid=$(jobs -p %+ 2>/dev/null || true)
+  presenter_capture_end
+  # The presenter must be on screen before pairing: the provider choice
+  # happens in the terminal, not after the browser asks. Without actual ready
+  # output the pairing is refused.
+  ready=0
+  for _ in $("$sys_seq" 1 300); do
+    if "$sys_grep" -q 'status=choose-provider' "$presenter_output" 2>/dev/null; then
+      ready=1
+      break
+    fi
+    "$sys_sleep" 0.1
+  done
+  [ "$ready" = 1 ] || presenter_refuse 'presenter did not become ready'
+  if [ "$mode" = private ] && { [ -z "$presenter_relay_pid" ] || ! kill -0 "$presenter_pid" 2>/dev/null; }; then
+    presenter_refuse 'owned presenter stopped before pairing'
+  fi
+  if [ "$mode" = private ]; then
+    await_choice || presenter_refuse 'invalid or multiple presenter actions'
+    # End the owned selector and drain its transcript before committing a
+    # single selection to the terminal start request.
+    if ! kill -0 "$presenter_relay_pid" 2>/dev/null && ! kill -0 "$presenter_pid" 2>/dev/null; then
+      presenter_refuse 'presenter action did not settle'
+    fi
+    kill -TERM "$presenter_pid" 2>/dev/null || true
+    kill -TERM "$presenter_relay_pid" 2>/dev/null || true
+    wait "$presenter_pid" 2>/dev/null || true
+    presenter_pid=""
+    presenter_relay_pid=""
+    [ "$(read_choice)" = "$presenter_provider" ] || presenter_refuse 'invalid or multiple presenter actions'
+  fi
+  rm -rf "$presenter_scratch"
+}
+# --- end shared presenter check ---
+if [ -z "$ENTRY" ]; then
+  launch_presenter public
+  exit 1
+fi
+if [ "$presenter_fixture" = 1 ]; then
+  launch_presenter fixture
+  exit 0
+fi
+if [[ ! "$REGISTRY_PIN" =~ ^[a-f0-9]{64}$ ]] || [ ! -f "$REGISTRY" ] || [ -L "$REGISTRY" ]; then
+  echo 'An existing independently pinned public issuer registry is required; trust will not be downloaded or replaced.' >&2; exit 1
+fi
+for tool in curl openssl; do
+  command -v "$tool" >/dev/null 2>&1 || { echo "Required system tool unavailable: $tool" >&2; exit 1; }
+done
+# Admit only the exact, single-authority JSON emitted by TEST staging. The
+# independent whole-file pin selects the public key, not a name in an offer.
+# No JSON normalization: duplicate keys, extra scopes and escapes must fail.
+guest_registry_valid() {
+  /usr/bin/perl -T -MDigest::SHA=sha256_hex -MMIME::Base64 -MMath::BigInt -e '
+    my ($pin) = @ARGV;
+    my $n = read(STDIN, my $registry, 1025);
+    exit 1 unless $n && $n <= 1024 && sha256_hex($registry) eq $pin;
+    my $prefix = q!{"schema":"kit-trusted-issuer-registry","contractVersion":"1.0.0","registryId":"box-stage-test-registry","revokedArtifactIds":[],"issuers":[{"issuerId":"box-stage-operator-issuer","payloadSchemas":["kit-license-entitlement-grant"],"namespaces":["citadelfoundation.box"],"purposes":["product-license"],"resourceOwners":["citadelfoundation"],"keys":[{"keyId":"box-stage-operator-key","algorithm":"ed25519","publicKey":"!;
+    my $suffix = q!"}]}]}!;
+    exit 1 unless $registry =~ /\A\Q$prefix\E([A-Za-z0-9+\/]{43}=)\Q$suffix\E\n?\z/;
+    my $key = $1;
+    my $bytes = decode_base64($key);
+    exit 1 unless encode_base64($bytes, "") eq $key;
+    # Reject noncanonical, off-curve and small-order compressed Ed25519
+    # points. For y, x^2 = (y^2 - 1) / (1 + d*y^2), d = -121665/121666.
+    my $p = Math::BigInt->new(2)->bpow(255) - 19;
+    my $y = Math::BigInt->from_hex("0x" . unpack("H*", scalar reverse $bytes)) % ($p+19);
+    exit 1 if $y >= $p || !$y;
+    my $yy = ($y * $y) % $p;
+    my $den = (121666 - 121665 * $yy) % $p;
+    my $num = (121666 * ($yy - 1)) % $p;
+    exit 1 if ($yy * $den + $num) % $p == 0;
+    exit 1 unless ($num * $den)->bmodpow(($p - 1) >> 1, $p) == 1;
+    seek(STDIN, 0, 0) or exit 1;
+  ' "$REGISTRY_PIN"
+}
+guest_owned_path() {
+  local mode acl
+  [ ! -L "$1" ] && [ -O "$1" ] || return 1
+  mode=$(/usr/bin/stat -f '%Lp' "$1") && [ "$((8#$mode & 0022))" = 0 ] || return 1
+  acl=$(LC_ALL=C /bin/ls -lde "$1") && [[ "$acl" != *' allow '* ]]
+}
+registry_matches() {
+  if [ "$guest" = 1 ]; then
+    [[ "$HOME" = /* ]] && guest_owned_path "$HOME" && guest_owned_path "$HOME/.kit" &&
+      guest_owned_path "$HOME/.kit/box" && guest_owned_path "$REGISTRY" &&
+      [ -f "$REGISTRY" ] && [ -s "$REGISTRY" ] || return 1
+  fi
+  checksum_matches "$REGISTRY" "$REGISTRY_PIN"
+}
+registry_matches || { echo 'Existing issuer registry pin mismatch.' >&2; exit 1; }
+if [ "$guest" = 1 ]; then
+  guest_registry_valid < "$REGISTRY" || { echo 'TEST issuer registry refused.' >&2; exit 1; }
+  launch_presenter public
+  case "$presenter_provider" in github|google) ;; *) guest_refuse ;; esac
+  registry_matches || guest_refuse
+elif [ -n "$PRIVATE_PRESENTER_RECORD_PIN" ]; then
+  launch_presenter private
+elif [ "$presenter_first_fixture" = 1 ]; then
+  launch_presenter fixture
+  presenter_provider="$fixture_bound_provider"
+fi
+# Hold the guest scratch as cwd and its private parent on fd 8. Never
+# resolve the download path for writes or recursively remove a replacement.
+guest_owned_directory() {
+  [ -d "$1" ] && guest_owned_path "$1"
+}
+guest_paths_match() {
+  local path
+  for path in "$HOME" "$HOME/.local" "$HOME/.local/share" "$HOME/.local/share/citadel"; do
+    guest_owned_directory "$path" || return 1
+  done
+  [ ! -L "$DOWNLOAD_DIR" ] && [ ! -L "$guest_stage" ] &&
+    [ .. -ef "$DOWNLOAD_DIR" ] && [ . -ef "$guest_stage" ] &&
+    [ "$(pwd -P)" = "$guest_stage" ] &&
+    [ "$(/usr/bin/stat -f '%d:%i:%u:%Lp' ..)" = "$guest_parent_id" ] &&
+    [ "$(/usr/bin/stat -f '%u:%Lp' .)" = "$EUID:700" ] &&
+    (cd -P .. && retrieval_cwd_matches "$DOWNLOAD_DIR") &&
+    retrieval_cwd_matches "$guest_stage"
+}
+guest_same_member() {
+  [ -f ./box ] && [ ! -L ./box ] && [ -O ./box ] &&
+    [ "$(/usr/bin/stat -f '%d:%i:%l' ./box)" = "$guest_member_id" ]
+}
+# Compare the name in the held cwd to the exclusive writer, even when the
+# reader could not open. Never clean up a replacement by pathname alone.
+guest_unlink_snapshot() {
+  /usr/bin/perl -Te '
+    my @w = stat(STDOUT); my @r = stat(STDIN); my @n = lstat("issuer.snapshot");
+    exit 1 unless @w && @n && -f _ && $n[3] == 1 && $n[4] == $> &&
+      $w[0] == $n[0] && $w[1] == $n[1];
+    if ($ARGV[0] eq "verify") {
+      exit 1 unless @r && ($n[2] & 0777) == 0400 && $n[7] == 0 &&
+        $r[0] == $n[0] && $r[1] == $n[1];
+    }
+    unlink("issuer.snapshot") or exit 1;
+    my @held = stat(STDOUT);
+    exit 1 unless @held && $held[3] == 0;
+  ' "$1" >&6
+}
+guest_cleanup() {
+  if [ "$guest_snapshot_pending" = 1 ]; then
+    guest_unlink_snapshot cleanup </dev/null || :
+  fi
+  exec 6>&- 7<&-
+  # The held cwd still addresses our own files even after an ancestor move.
+  if [ -n "$guest_member_id" ] && guest_same_member; then
+    /usr/bin/chflags -h nouchg ./box && guest_same_member && /bin/rm -f ./box
+  fi
+  /bin/rm -f ./http-body ./offer ./request.json ./challenge.json ./signature ./response.json
+  if guest_paths_match; then /bin/rmdir "$guest_stage" 2>/dev/null || :; fi
+  if [ -n "$resume_lock" ]; then rmdir "$resume_lock"; fi
+}
+guest_prepare_download() {
+  local part path
+  unset CDPATH
+  cd -P -- "$HOME" && [ "$(pwd -P)" = "$HOME" ] && [ -O . ] || return 1
+  path="$HOME"
+  for part in .local share citadel downloads; do
+    guest_owned_directory . || return 1
+    if [ ! -e "$part" ] && [ ! -L "$part" ]; then /bin/mkdir -m 700 "$part" || return 1; fi
+    path="$path/$part"
+    [ ! -L "$part" ] && cd -P -- "$part" && [ -O . ] && [ "$(pwd -P)" = "$path" ] || return 1
+  done
+  DOWNLOAD_DIR="$path"
+  retrieval_cwd_matches "$DOWNLOAD_DIR" || return 1
+  exec 8<. || return 1
+  guest_parent_id=$(/usr/bin/perl -Te 'my @s=stat(STDIN); printf "%d:%d:%d:%o", @s[0,1,4], $s[2]&0777' <&8) || return 1
+  guest_stage="$DOWNLOAD_DIR/$(/usr/bin/mktemp -d .terminal-XXXXXXXX)" || return 1
+  cd -P -- "${guest_stage##*/}" && guest_paths_match || return 1
+  guest_member_id=''
+  guest_snapshot_pending=0
+  trap guest_cleanup EXIT
+  scratch=.
+}
+# Darwin cannot execute /dev/fd/N. Keep the original inode open on fd 9,
+# require the user-immutable flag through exit and recheck every invocation.
+guest_member_ready() {
+  guest_same_member &&
+    /usr/bin/perl -T -MDigest::SHA -e '
+      seek(STDIN, 0, 0) or exit 1;
+      exit (Digest::SHA->new(256)->addfile(\*STDIN)->hexdigest eq $ARGV[0] ? 0 : 1);
+    ' "$guest_sha" <&9 &&
+    guest_paths_match && registry_matches &&
+    [ "$(/usr/bin/stat -f '%d:%i:%l:%Lp:%z:%f' ./box)" = "$guest_member_id:500:$guest_size:2" ]
+}
+# Kit stats and reads a regular file. Unlink the private snapshot in the
+# held cwd before copying any bytes, close its writer, then validate and
+# rewind the very read-only descriptor inherited by license complete.
+guest_registry_snapshot() {
+  guest_paths_match && [ ! -e ./issuer.snapshot ] && [ ! -L ./issuer.snapshot ] || return 1
+  set -o noclobber
+  umask 0377 || return 1
+  # Defer INT/TERM until EXIT knows whether it owns the new leaf.
+  presenter_capture_begin
+  exec 6>./issuer.snapshot || { presenter_capture_end; umask 077; set +o noclobber; return 1; }
+  guest_snapshot_pending=1
+  presenter_capture_end
+  umask 077 || return 1
+  set +o noclobber
+  exec 7<./issuer.snapshot || return 1
+  guest_unlink_snapshot verify <&7 || return 1
+  guest_snapshot_pending=0
+  /usr/bin/head -c 1025 < "$REGISTRY" >&6 || return 1
+  exec 6>&-
+  guest_registry_valid <&7
+}
+run_candidate() {
+  if [ "$guest" = 1 ]; then
+    guest_member_ready || { echo 'Guest member custody changed; refusing execution.' >&2; return 1; }
+    local code=0
+    command ./box "$@" 8<&- 9<&- || code=$?
+    guest_member_ready || { echo 'Guest custody changed during execution.' >&2; return 1; }
+    return "$code"
+  else
+    "$binary_path" "$@"
+  fi
+}
+umask 077
+if [ "$guest" = 1 ]; then
+  guest_prepare_download || { echo 'Private guest downloads directory refused.' >&2; exit 1; }
+elif [ -n "$RETRIEVAL_DIR" ]; then
+  scratch=$(mktemp -d ./.terminal-XXXXXXXX)
+elif [ -n "$fixture_bound_provider" ]; then
+  scratch=$(mktemp -d /tmp/box-fixture-terminal.XXXXXXXX)
+else
+  DOWNLOAD_DIR="${BOX_STANDALONE_DOWNLOAD_DIR:-$HOME/.local/share/citadel/downloads}"
+  mkdir -p "$DOWNLOAD_DIR"
+  scratch=$(mktemp -d "$DOWNLOAD_DIR/.terminal-XXXXXXXX")
+fi
+resume_lock=""
+terminal_base="$ENTRY/api/box/private-installer/terminal"
+# Direct loopback only: -q MUST be curl's first option. Ignore proxy environment,
+# disable curlrc, refuse redirects, and disclose a body only for the exact status.
+terminal_curl() {
+  local output="$1"; shift
+  curl -q --proxy '' --noproxy '*' --proto '=http' --proto-redir '=http' \
+    --max-redirs 0 --silent --connect-timeout 5 --max-time 30 \
+    --output "$output" --write-out '%{http_code}' \
+    -H 'Content-Type: application/x-www-form-urlencoded' --data-binary @- "$@"
+}
+http_post() {
+  local action="$1" expected="$2" status limit=0; shift 2
+  case "$action" in
+    start) limit=65 ;; # 64 hex digits and LF
+    poll) limit=1024 ;; # pending or the eight-line offer
+  esac
+  if ! status=$(
+    if [ "$limit" -gt 0 ]; then
+      # Older curl cannot enforce --max-filesize on chunked bodies.
+      exec 4>&1
+      terminal_curl /dev/fd/3 --max-filesize "$limit" "$@" "$terminal_base/$action" 3>&1 >&4 |
+        head -c "$((limit + 1))" > "$scratch/http-body"
+    elif [ "$guest" = 1 ] && [ "$action" = download ]; then
+      set -o noclobber
+      exec 4>&1
+      terminal_curl /dev/fd/3 --max-filesize "$guest_size" "$terminal_base/$action" 3>&1 >&4 |
+        head -c "$((guest_size + 1))" > "$scratch/http-body"
+    elif [ -n "$fixture_bound_provider" ] && [ "$action" = download ]; then
+      # Separate status from body and cap the first disk write, including chunked bodies.
+      exec 4>&1
+      terminal_curl /dev/fd/3 "$@" "$terminal_base/$action" 3>&1 >&4 |
+        head -c 57 > "$scratch/http-body"
+    else
+      terminal_curl "$scratch/http-body" "$@" "$terminal_base/$action"
+    fi
+  ); then
+    rm -f "$scratch/http-body"; echo 'Direct loopback request failed.' >&2; return 1
+  fi
+  if [ "$limit" -gt 0 ] && ! [ "$(wc -c < "$scratch/http-body")" -le "$limit" ]; then
+    rm -f "$scratch/http-body"; echo 'Terminal response too large.' >&2; return 1
+  fi
+  if [ "$status" != "$expected" ]; then
+    rm -f "$scratch/http-body"; echo 'Unexpected terminal HTTP status; response discarded.' >&2; return 1
+  fi
+  # Command substitution would otherwise silently discard extra line endings.
+  if [ "$guest" = 1 ] && [ "$action" = start ]; then
+    local token
+    IFS= read -r token < "$scratch/http-body" && [[ "$token" =~ ^[a-f0-9]{64}$ ]] &&
+      printf '%s\n' "$token" | cmp -s - "$scratch/http-body" || return 1
+  fi
+  cat "$scratch/http-body"
+  rm -f "$scratch/http-body"
+}
+# Never put the verifier in a URL, argv, environment, file or diagnostic.
+post() {
+  local action="$1" expected=200; shift
+  case "$action" in request|proof) expected=202 ;; esac
+  printf 'id=%s&verifier=%s' "$pair_id" "$verifier" | http_post "$action" "$expected" "$@"
+}
+presenter_nonce=""
+if [ -n "$presenter_provider" ]; then
+  request_id=$(openssl rand -hex 32)
+  presenter_nonce=$({
+    printf 'presenterPhase=reserve&id=%s&platform=%s&release=%s&presenterProvider=%s' "$request_id" "$platform" "$TARGET" "$presenter_provider"
+    if [ -n "$fixture_bound_provider" ]; then printf '&fixtureCredential=%s' "$fixture_reserve_proof"; fi
+  } | http_post start 200)
+  unset fixture_reserve_proof
+  [[ "$presenter_nonce" =~ ^[a-f0-9]{64}$ ]] || { echo 'Presenter reservation refused.' >&2; exit 1; }
+fi
+verifier="$presenter_nonce$(openssl rand -hex 32)"
+challenge=$(printf '%s' "$verifier" | openssl dgst -sha256 -binary | openssl base64 -A | tr '+/' '-_' | tr -d '=')
+if [ -n "$presenter_nonce" ]; then
+  pair_id=$(printf 'presenterPhase=bind&id=%s&platform=%s&release=%s&presenterProvider=%s&challenge=%s&verifier=%s' \
+    "$presenter_nonce" "$platform" "$TARGET" "$presenter_provider" "$challenge" "$verifier" | http_post start 200)
+else
+  pair_id=$(printf 'challenge=%s&platform=%s&release=%s' "$challenge" "$platform" "$TARGET" | http_post start 200)
+fi
+[[ "$pair_id" =~ ^[0-9a-f]{64}$ ]] || { echo 'Terminal connection refused.' >&2; exit 1; }
+preapproval_refusal_matches() (
+  # server.ts refused(): exact public response, including absence of a trailing LF.
+  refusal='{"ok":false,"reason":"private-installer-refused","detail":"Request refused. Sign in again with the same account and retry."}'
+  trap 'rm -f "$scratch/refusal-body" "$scratch/refusal-headers" "$scratch/refusal-status"' EXIT
+  # The inherited file-size limit caps both body and headers even on curl
+  # versions that cannot enforce --max-filesize without Content-Length.
+  ulimit -f 16 || exit 1
+  printf 'id=%s&verifier=%s' "$pair_id" "$verifier" |
+    curl -q --proxy '' --noproxy '*' --proto '=http' --proto-redir '=http' \
+      --http1.1 --max-redirs 0 --silent --connect-timeout 5 --max-time 10 \
+      --max-filesize "${#refusal}" --dump-header "$scratch/refusal-headers" \
+      --output "$scratch/refusal-body" --write-out '%{http_code}' \
+      -H 'Content-Type: application/x-www-form-urlencoded' --data-binary @- \
+      "$terminal_base/download" > "$scratch/refusal-status" || exit 1
+  printf '403' | cmp -s - "$scratch/refusal-status" || exit 1
+  printf '\r\n\r\n' | cmp -s - <(tail -c 4 "$scratch/refusal-headers") || exit 1
+  # One complete final HTTP head and one exact JSON media type. Refuse folded
+  # or duplicate headers, redirects, and any extra response block/trailers.
+  LC_ALL=C awk '
+    { if (ended || sub(/\r$/, "") != 1) exit 1 }
+    NR == 1 { if ($0 !~ /^HTTP\/1\.[01] 403( [ -~]*)?$/) exit 1; next }
+    $0 == "" { ended=1; next }
+    /^[^:[:space:]]+:/ {
+      colon=index($0, ":")
+      if (tolower(substr($0, 1, colon-1)) != "content-type") next
+      value=tolower(substr($0, colon+1))
+      sub(/^[ \t]+/, "", value); sub(/[ \t]+$/, "", value)
+      if (++types != 1 || value !~ /^application\/json([ \t]*;[ \t]*charset[ \t]*=[ \t]*utf-8)?$/) exit 1
+      next
+    }
+    { exit 1 }
+    END { if (!ended || types != 1) exit 1 }
+  ' "$scratch/refusal-headers" || exit 1
+  printf '%s' "$refusal" | cmp -s - "$scratch/refusal-body"
+)
+if [ "$CHECK_PREAPPROVAL_REFUSAL" = 1 ]; then
+  if [ -z "$presenter_nonce" ] || ! preapproval_refusal_matches 2>/dev/null; then
+    echo 'Preapproval refusal check: FAIL' >&2; exit 1
+  fi
+  echo 'Preapproval refusal check: PASS' >&2
+  # Launch the same attended browser flow without logging its pairing locator.
+  open_checked_browser() {
+    if [ "$os" = darwin ] && [ -x /usr/bin/open ]; then /usr/bin/open "$ENTRY/#terminal=$pair_id"
+    elif command -v xdg-open >/dev/null 2>&1; then xdg-open "$ENTRY/#terminal=$pair_id"
+    else return 1; fi
+  }
+  open_checked_browser >/dev/null 2>&1 || { echo 'Attended browser opening failed; retrieval not started.' >&2; exit 1; }
+else
+# Public locator, not a bearer credential. Browser approval cannot redeem bytes.
+echo "Connect only the terminal with identifier: $pair_id" >&2
+if [ -n "$presenter_provider" ]; then
+  echo "Open $ENTRY/#terminal=$pair_id and approve this terminal to continue the selected sign-in." >&2
+else
+  echo "Open $ENTRY/#terminal=$pair_id and approve this terminal. Reuse your eligible session, or choose your provider once." >&2
+fi
+# stdin may be the curl|bash pipe. Never prompt/read credentials from it.
+# GitHub component fixtures disable opening; root alone performs real Lab input.
+if [ "$guest" = 1 ]; then
+  /usr/bin/open "$ENTRY/#terminal=$pair_id" >/dev/null 2>&1 || { echo 'Browser opening failed; download not started.' >&2; exit 1; }
+elif [ "${BOX_STANDALONE_OPEN_BROWSER:-1}" = 1 ]; then
+  if [ "$os" = darwin ] && [ -x /usr/bin/open ]; then /usr/bin/open "$ENTRY/#terminal=$pair_id" >/dev/null 2>&1 || true
+  elif command -v xdg-open >/dev/null 2>&1; then xdg-open "$ENTRY/#terminal=$pair_id" >/dev/null 2>&1 || true; fi
+fi
+fi
+wait_for() {
+  local action="$1" output="$2" deadline=$((SECONDS + 300))
+  while [ "$SECONDS" -lt "$deadline" ]; do
+    post "$action" > "$output" || { echo 'Terminal handoff refused or expired; installation not started.' >&2; return 1; }
+    [ "$(head -n 1 "$output")" = pending ] || return 0
+    sleep 2
+  done
+  echo 'Terminal handoff expired; installation not started.' >&2; return 1
+}
+wait_for poll "$scratch/offer"
+# Fixed positional public text. Nothing from HTTP is evaluated as shell.
+{
+  IFS= read -r status; IFS= read -r account; IFS= read -r version
+  IFS= read -r checksum; IFS= read -r size; IFS= read -r policy
+  IFS= read -r policy_digest; IFS= read -r product_version
+} < "$scratch/offer"
+version_ok=0
+if [ -n "$DEV_RELEASE" ]; then
+  if [ "$version" = "$DEV_RELEASE" ]; then version_ok=1; fi
+elif [[ "$version" =~ ^0\.0\.0-ci\.[a-f0-9]{12}$ ]]; then
+  version_ok=1
+fi
+if [ "$status" != eligible ] || [[ ! "$account" =~ ^(github-user-[1-9][0-9]*|google-user-[A-Za-z0-9._-]{1,64})$ ]] ||
+   [ "$version_ok" != 1 ] || [[ ! "$checksum" =~ ^[a-f0-9]{64}$ ]] ||
+   [[ ! "$size" =~ ^[1-9][0-9]{0,9}$ ]] || [ "$policy" != box-private-beta ] ||
+   [ "$policy_digest" != sha256:1f80d91901084aa2151fa958dade20b40af294d53dec22396672d5379dde4c9d ] || [ "$product_version" != 1.0.0 ]; then
+  echo 'Invalid candidate or activation contract; installation not started.' >&2; exit 1
+fi
+if [ -n "$TARGET" ] && [ "$TARGET" != stable ] && [ "$TARGET" != latest ] && [ "$TARGET" != "$version" ]; then
+  echo 'Candidate release mismatch; installation not started.' >&2; exit 1
+fi
+if [ "$guest" = 1 ]; then
+  # Compare the entire wire record, including its final LF, before redeeming.
+  if [ "${account%%-*}" != "$presenter_provider" ] || [ "$version" != "$guest_release" ] ||
+     [ "$checksum" != "$guest_sha" ] || [ "$size" != "$guest_size" ] ||
+     ! printf '%s\n' "$status" "$account" "$version" "$checksum" "$size" "$policy" "$policy_digest" "$product_version" | cmp -s - "$scratch/offer" ||
+     ! registry_matches || ! guest_paths_match; then
+    echo 'Guest offer or issuer mismatch; download not started.' >&2; exit 1
+  fi
+fi
+binary_path="$scratch/box"
+if [ -n "$fixture_bound_provider" ]; then
+  # Independent identity of the inert 56-byte Mach-O header (not a server-supplied pin).
+  fixture_sha=a218ef83543d7b52913f874d47f62e5d634ecab16106fe5f0101edaf5bfa6610
+  if [ "$size" != 56 ] || [ "$checksum" != "$fixture_sha" ]; then
+    echo 'Fixture offer identity mismatch; download not started.' >&2; exit 1
+  fi
+  if ! post download > "$binary_path" ||
+     [ "$(wc -c < "$binary_path" | tr -d '[:space:]')" != 56 ] ||
+     ! checksum_matches "$binary_path" "$fixture_sha"; then
+    echo 'Fixture body refused; no handoff.' >&2; exit 1
+  fi
+  printf 'HANDOFF fixture download verified: 56 bytes. No install or activation.\n'
+  exit 0
+fi
+echo 'Eligibility confirmed. Downloading the exact authorized Box candidate...' >&2
+if [ -n "$RETRIEVAL_DIR" ]; then
+  retrieval_parent_ready || { echo 'Retrieval output is no longer available.' >&2; exit 1; }
+  post download --max-filesize "$size" > "$binary_path"
+  measured_size=$(wc -c < "$binary_path" | tr -d '[:space:]')
+  measured_sha=$(shasum -a 256 "$binary_path" | cut -d' ' -f1)
+  if [ "$measured_size" != "$size" ] || [ "$measured_sha" != "$checksum" ]; then
+    echo 'Retrieved Box checksum or size does not match the eligible offer.' >&2; exit 1
+  fi
+  # Open the measured input from the held parent, then enter the newly created
+  # private child and hold it through the write and readback. Never unlink an
+  # output by name on failure; the EXIT trap cleans only held-parent scratch.
+  if ! (
+    retrieval_parent_ready && mkdir -m 700 -- "$retrieval_leaf" &&
+      [ ! -L "$retrieval_leaf" ] && cd -P -- "$retrieval_leaf" &&
+      retrieval_cwd_matches "$RETRIEVAL_DIR" &&
+      [ ! -e ./box ] && [ ! -L ./box ] &&
+      (set -o noclobber; cat > ./box) &&
+      [ "$(wc -c < ./box | tr -d '[:space:]')" = "$measured_size" ] &&
+      checksum_matches ./box "$measured_sha" && [ .. -ef "$retrieval_parent" ] &&
+      retrieval_cwd_matches "$RETRIEVAL_DIR" &&
+      printf '{"schema":"box-private-dev-retrieval-v1","version":"%s","platform":"%s","size":%s,"sha256":"%s","file":"box"}\n' \
+        "$version" "$platform" "$measured_size" "$measured_sha"
+  ) < "$binary_path"; then
+    echo 'Retrieval output did not verify. No receipt issued; preserve any owned output for inspection.' >&2; exit 1
+  fi
+  exit 0
+fi
+if [ "$guest" = 1 ]; then
+  # Exclusive creation with no executable bits. Bind the reader to the same
+  # file as the writer before spending the single-use authorization.
+  [ ! -e ./box ] && [ ! -L ./box ] || guest_refuse
+  set -o noclobber
+  exec 7>./box
+  set +o noclobber
+  exec 9<./box
+  writer_id=$(/usr/bin/perl -Te 'print join(":", (stat(STDIN))[0,1,3])' <&7)
+  [[ "$writer_id" =~ ^[0-9]+:[0-9]+:1$ ]] &&
+    [ "$writer_id" = "$(/usr/bin/perl -Te 'print join(":", (stat(STDIN))[0,1,3])' <&9)" ] || guest_refuse
+  guest_member_id="$writer_id"
+  guest_same_member && guest_paths_match && registry_matches || guest_refuse
+  post download >&7
+  exec 7>&-
+  guest_same_member && guest_paths_match || { echo 'Guest download path changed.' >&2; exit 1; }
+else
+  post download > "$binary_path"
+fi
+if ! checksum_matches "$binary_path" "$checksum" || [ "$(wc -c < "$binary_path" | tr -d ' ')" != "$size" ]; then
+  echo 'Candidate checksum or size mismatch; installation not started.' >&2; exit 1
+fi
+if [ "$guest" = 1 ] && ! registry_matches; then
+  echo 'Issuer registry changed; activation not started.' >&2; exit 1
+fi
+if [ "$guest" = 1 ]; then
+  guest_same_member && /usr/bin/perl -Te 'chmod 0500, \*STDIN or exit 1' <&9 &&
+    guest_same_member && /usr/bin/chflags -h uchg ./box && guest_member_ready || {
+      echo 'Guest member custody refused.' >&2; exit 1
+    }
+else
+  chmod 700 "$binary_path"
+fi
+# Device proof requires an absolute approved-request path. Only the candidate
+# uses these absolute paths, immediately after the held-cwd identity check.
+candidate_dir="$scratch"
+if [ "$guest" = 1 ]; then candidate_dir="$guest_stage"; fi
+# Kit415 owns key creation and completion. This path matches its published store
+# layout; the key is never read by this shell or sent to the operator.
+if [ "$os" = darwin ]; then key_path="$HOME/Library/Application Support/CitadelFoundation/Kit/license/device-key.json"
+else key_path="${XDG_DATA_HOME:-$HOME/.local/share}/citadelfoundation/kit/license/device-key.json"; fi
+# Persist only public request material. A failed/unknown attempt is never replaced
+# with a fresh identity, and no provider/OAuth/PKCE material enters this directory.
+refuse_resume() { echo 'Activation recovery state refused. Preserve it and ask the operator; no new request or installation was started.' >&2; exit 1; }
+owned_path() {
+  local info owner mode
+  [ ! -L "$1" ] || return 1
+  info=$(stat -c '%u %a' "$1" 2>/dev/null) || info=$(stat -f '%u %Lp' "$1" 2>/dev/null) || return 1
+  owner=${info%% *}; mode=${info#* }
+  [[ "$owner" =~ ^[0-9]+$ && "$mode" =~ ^[0-7]{3,4}$ ]] || return 1
+  [ "$owner" = "$(id -u)" ] && [ "$((8#$mode & 0022))" -eq 0 ]
+}
+for parent in "$HOME/.kit" "$HOME/.kit/box" "$HOME/.kit/box/activation-resume"; do
+  if [ ! -e "$parent" ] && [ ! -L "$parent" ]; then mkdir -m 700 "$parent" || refuse_resume; fi
+  [ -d "$parent" ] && owned_path "$parent" || refuse_resume
+done
+resume="$HOME/.kit/box/activation-resume"
+# Existing lock/partial record is an indeterminate operation, not permission to retry.
+mkdir "$resume/lock" 2>/dev/null || refuse_resume
+resume_lock="$resume/lock"
+[ ! -e "$resume/record.pending" ] && [ ! -L "$resume/record.pending" ] || refuse_resume
+record="$resume/record"
+if [ -e "$record" ] || [ -L "$record" ]; then
+  [ -d "$record" ] && owned_path "$record" || refuse_resume
+  [ ! -e "$record/install-started" ] && [ ! -L "$record/install-started" ] || refuse_resume
+  for file in "$record/request.json" "$record/identity"; do
+    [ -f "$file" ] && owned_path "$file" || refuse_resume
+  done
+  {
+    IFS= read -r device; IFS= read -r saved_account; IFS= read -r saved_version
+    IFS= read -r saved_policy; IFS= read -r saved_digest; IFS= read -r saved_product
+    IFS= read -r saved_registry; IFS= read -r saved_request_hash
+  } < "$record/identity"
+  [[ "$device" =~ ^box-[a-f0-9]{32}$ && "$saved_request_hash" =~ ^[a-f0-9]{64}$ ]] || refuse_resume
+  [ "$saved_account" = "$account" ] && [ "$saved_version" = "$version" ] &&
+    [ "$saved_policy" = "$policy" ] && [ "$saved_digest" = "$policy_digest" ] &&
+    [ "$saved_product" = "$product_version" ] && [ "$saved_registry" = "$REGISTRY_PIN" ] || refuse_resume
+  checksum_matches "$record/request.json" "$saved_request_hash" || refuse_resume
+  cat "$record/request.json" > "$scratch/request.json"
+else
+  # Fence key/request creation before executing the candidate; interrupted commands
+  # leave an indeterminate public record, never permission to generate another one.
+  mkdir "$resume/record.pending" || refuse_resume
+  device="box-$(openssl rand -hex 16)"
+  run_candidate license request --account "$account" --device "$device" \
+    --resource-owner citadelfoundation --resource-id box --channel standalone \
+    --product-version "$product_version" --issuer-namespace citadelfoundation.box \
+    --purpose product-license --trust-tier private-beta --out "$candidate_dir/request.json" --json >/dev/null
+  # The candidate owns key validation; neither this shell nor the operator reads it.
+  cat "$scratch/request.json" > "$resume/record.pending/request.json"
+  if [ "$os" = darwin ]; then request_hash=$(shasum -a 256 "$scratch/request.json" | cut -d' ' -f1)
+  else request_hash=$(sha256sum "$scratch/request.json" | cut -d' ' -f1); fi
+  printf '%s\n' "$device" "$account" "$version" "$policy" "$policy_digest" "$product_version" "$REGISTRY_PIN" "$request_hash" > "$resume/record.pending/identity"
+  mv "$resume/record.pending" "$record"
+fi
+post request --data-urlencode "request@$scratch/request.json" > /dev/null
+wait_for challenge "$scratch/challenge.json"
+BOX_DEVICE_KEY_FILE="$key_path" BOX_DEVICE_ACTIVATION_REQUEST="$candidate_dir/request.json" \
+  run_candidate device-proof < "$scratch/challenge.json" > "$scratch/signature"
+signature=$(cat "$scratch/signature")
+[[ "$signature" =~ ^[A-Za-z0-9+/]{86}==$ ]] || { echo 'Device proof refused; installation not started.' >&2; exit 1; }
+post proof --data-urlencode "signature=$signature" > /dev/null
+wait_for response "$scratch/response.json"
+# Recheck existing trust immediately before verification; never write to it.
+registry_matches || { echo 'Issuer registry changed; installation not started.' >&2; exit 1; }
+completion_registry="$REGISTRY"
+if [ "$guest" = 1 ]; then
+  guest_registry_snapshot || { echo 'TEST issuer snapshot refused; installation not started.' >&2; exit 1; }
+  completion_registry=/dev/fd/7
+fi
+run_candidate license complete --request "$candidate_dir/request.json" --response "$candidate_dir/response.json" \
+  --issuer-registry "$completion_registry" --policy-id "$policy" --policy-digest "$policy_digest" --json >/dev/null
+if [ "$guest" = 1 ]; then exec 7<&-; fi
+echo 'Device activation verified. Setting up Box...' >&2
+# The actual validated #143 release ID, NOT BOX_ADMISSION_PRODUCT_VERSION.
+# Never automatically replay a native installer whose prior result is unknown.
+(set -o noclobber; printf '%s\n' "$version" > "$record/install-started") || refuse_resume
+install_argv=("${presentation_args[@]}" --release-version "$version")
+install_code=0
+if [ "$guest" = 1 ]; then
+  run_candidate "${install_argv[@]}" < /dev/tty || install_code=$?
+else
+  "$binary_path" "${install_argv[@]}" || install_code=$?
+fi
+if [ "$install_code" -ne 0 ]; then
+  echo "Box setup incomplete (exit $install_code). See the failed stage above." >&2
+  echo 'Retain the reported state and inspect read-only status/logs. Do not force, resume or blindly retry this installer.' >&2
+fi
+exit "$install_code"
